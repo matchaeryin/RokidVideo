@@ -8,7 +8,6 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -146,8 +145,16 @@ class VideoRecorder(
         val provider = awaitProvider() ?: return false
         provider.unbindAll()
 
+        val cameraInfo = CameraSelector.DEFAULT_BACK_CAMERA
+            .filter(provider.getAvailableCameraInfos())
+            .firstOrNull()
+        if (cameraInfo == null) {
+            Log.e(TAG, "back camera not found")
+            return false
+        }
+
         val qualities = runCatching {
-            QualitySelector.getSupportedQualities(provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA))
+            QualitySelector.getSupportedQualities(cameraInfo)
         }.getOrElse {
             Log.e(TAG, "query camera info failed", it)
             return false
@@ -158,7 +165,8 @@ class VideoRecorder(
         }
 
         val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.none()))
+            // 只请求 FHD 且不设回退：设备不支持时直接失败，不静默降级成低分辨率
+            .setQualitySelector(QualitySelector.from(Quality.FHD))
             .build()
 
         val builder = VideoCapture.Builder(recorder)
