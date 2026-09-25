@@ -1,0 +1,57 @@
+name: Build Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # gh release 创建 Release 所需
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-disabled: false
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK with short SHA
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/*.apk out/RokidVideo-${GITHUB_SHA::7}.apk
+          ls -la out/
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          # 用 notes-file 避免 commit message 中的引号字符破坏 bash 引号匹配
+          {
+            echo "自动构建 Debug APK（debug 签名，可直接安装到眼镜调试）。"
+            echo ""
+            echo "录像规格：1080p30（1920x1080 @ 30fps）"
+            echo "落盘路径：/sdcard/Pictures/bare_video/video_yyyyMMdd_HHmmss_HHmmss.mp4"
+            echo ""
+            echo "Commit: $COMMIT_MSG"
+          } > release-notes.md
+          gh release create "v${GITHUB_SHA::7}" \
+            out/*.apk \
+            --title "RokidVideo debug ${GITHUB_SHA::7}" \
+            --notes-file release-notes.md

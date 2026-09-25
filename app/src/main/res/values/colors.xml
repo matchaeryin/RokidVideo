@@ -1,0 +1,4 @@
+<resources>
+    <!-- 图标底色：与采集应用一致的紫色 -->
+    <color name="ic_launcher_background">#6A2C8F</color>
+</resources>

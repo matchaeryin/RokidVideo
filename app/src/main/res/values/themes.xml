@@ -1,0 +1,7 @@
+<resources>
+    <!-- 眼镜 480×640 单绿屏：深色背景、无标题栏 -->
+    <style name="Theme.RokidVideo" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>
