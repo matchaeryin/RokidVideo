@@ -32,8 +32,9 @@ class BatteryMonitor(private val context: Context) {
         override fun onReceive(c: Context, intent: Intent) {
             if (intent.action != Intent.ACTION_BATTERY_CHANGED) return
             _level.value = intent.batteryPercent()
-            _isCharging.value = intent.batteryStatus() == BatteryManager.BATTERY_STATUS_CHARGING ||
-                    intent.batteryStatus() == BatteryManager.BATTERY_STATUS_FULL
+            val status = intent.batteryStatus()
+            _isCharging.value = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
         }
     }
 

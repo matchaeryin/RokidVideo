@@ -34,10 +34,10 @@ sealed interface VideoState {
     /** 准备中（绑定相机 / 启动录制 / 保存中） */
     data class Preparing(val message: String) : VideoState
 
-    /** 录制中 */
+    /** 录制中；[bytes] 为已写入字节数，供调试/后续展示 */
     data class Recording(val startedAtMs: Long, val bytes: Long) : VideoState
 
-    /** 已保存（含文件路径） */
+    /** 已保存；[complete] 为 false 表示录制被中断但保留了已有数据 */
     data class Saved(val file: File, val complete: Boolean) : VideoState
 
     /** 出错 */
@@ -55,6 +55,8 @@ sealed interface VideoState {
  *
  * 落盘：先写 `video_yyyyMMdd_HHmmss.pending.mp4`，结束后重命名为
  * `video_yyyyMMdd_HHmmss_HHmmss.mp4`（日期 + 开始/结束时间）。
+ *
+ * 线程约定：所有公开方法与 CameraX 回调都在主线程执行，内部状态无需加锁。
  */
 class VideoRecorder(
     private val context: Context,
@@ -70,7 +72,7 @@ class VideoRecorder(
         private const val AUDIO_ENABLED = true
     }
 
-    private val storage = VideoStorage()
+    private val storage = VideoStorage(context)
     private val wakeLock = WakeLockManager(context)
 
     private val _state = MutableStateFlow<VideoState>(VideoState.Idle)
@@ -80,44 +82,77 @@ class VideoRecorder(
     private var recording: Recording? = null
     private var recordingStartedAt = 0L
 
-    /** 开始录制（必要时先绑定相机） */
+    /** 防止重复进入 start()（bindCamera 会挂起，期间可能再次点击） */
+    @Volatile private var starting = false
+
+    /** 防止重复 stop() */
+    @Volatile private var stopping = false
+
+    /** Activity 已销毁：不再发起新录制，已有录制尽快收尾 */
+    @Volatile private var released = false
+
+    /** 开始录制（必要时先绑定相机）。成功返回 true。 */
     suspend fun start(): Boolean {
-        if (_state.value is VideoState.Recording) return true
+        if (starting || stopping || released) return false
+        if (_state.value is VideoState.Recording || _state.value is VideoState.Preparing) return false
         if (!BarePermissions.hasCameraAndMic(context)) {
             _state.value = VideoState.Error("缺少相机/麦克风权限")
             return false
         }
 
-        _state.value = VideoState.Preparing("启动相机…")
-        if (!bindCamera()) {
-            _state.value = VideoState.Error("设备不支持 1080p 录制或相机绑定失败")
-            return false
-        }
-        val capture = videoCapture ?: run {
-            _state.value = VideoState.Error("相机未就绪")
-            return false
-        }
-
-        val pending = storage.newPendingFile()
-        val options = FileOutputOptions.Builder(pending).build()
-        val pendingRecording = capture.output
-            .prepareRecording(context, options)
-            .apply { if (AUDIO_ENABLED) withAudioEnabled() }
-
-        recordingStartedAt = System.currentTimeMillis()
+        starting = true
         return try {
+            _state.value = VideoState.Preparing("启动相机…")
+            if (!bindCamera()) {
+                // 绑定期间 Activity 被销毁时不算错误
+                _state.value = if (released) {
+                    VideoState.Idle
+                } else {
+                    VideoState.Error("设备不支持 1080p 录制或相机绑定失败")
+                }
+                return false
+            }
+            val capture = videoCapture
+            if (capture == null) {
+                _state.value = VideoState.Error("相机未就绪")
+                return false
+            }
+            // bindCamera 期间 Activity 可能已销毁
+            if (released) {
+                _state.value = VideoState.Idle
+                return false
+            }
+
+            val pending = storage.newPendingFile()
+            val options = FileOutputOptions.Builder(pending).build()
+            val pendingRecording = capture.output
+                .prepareRecording(context, options)
+                .apply { if (AUDIO_ENABLED) withAudioEnabled() }
+
+            recordingStartedAt = System.currentTimeMillis()
+            // 先拿 WakeLock 再启动，避免启动瞬间 CPU 休眠；异常路径统一释放
+            wakeLock.acquireForCapture()
             recording = pendingRecording.start(ContextCompat.getMainExecutor(context)) { event ->
                 onRecordEvent(event)
             }
-            wakeLock.acquireForCapture()
             _state.value = VideoState.Recording(recordingStartedAt, 0L)
-            Log.i(TAG, "recording -> ${pending.absolutePath} (${CONSTANT.VIDEO_WIDTH_PX}x${CONSTANT.VIDEO_HEIGHT_PX}@$TARGET_FPS)")
+            Log.i(
+                TAG,
+                "recording -> ${pending.absolutePath} " +
+                    "(${CONSTANT.VIDEO_WIDTH_PX}x${CONSTANT.VIDEO_HEIGHT_PX}@$TARGET_FPS)"
+            )
+            // 启动过程中用户已退出：立即收尾，Finalize 后文件仍会保留
+            if (released) stop()
             true
         } catch (e: Exception) {
             Log.e(TAG, "start recording failed", e)
+            wakeLock.release()
             storage.discardPending()
+            recording = null
             _state.value = VideoState.Error("录像启动失败：${e.message}")
             false
+        } finally {
+            starting = false
         }
     }
 
@@ -125,24 +160,57 @@ class VideoRecorder(
     fun stop() {
         val active = recording
         if (active == null) {
+            // 理论上不会出现；兜底避免状态卡在 Recording
             if (_state.value is VideoState.Recording) _state.value = VideoState.Idle
             return
         }
+        if (stopping) return
+        stopping = true
         _state.value = VideoState.Preparing("保存中…")
-        runCatching { active.stop() }
+        runCatching { active.stop() }.onFailure { e ->
+            Log.e(TAG, "stop failed", e)
+            stopping = false
+            recording = null
+            wakeLock.release()
+            storage.discardPending()
+            _state.value = VideoState.Error("停止录制失败：${e.message}")
+        }
     }
 
-    /** ViewModel/Activity 销毁时调用：仅释放 WakeLock，相机由 Lifecycle 自动解绑 */
+    /**
+     * Activity 销毁时调用。
+     *
+     * 若仍在录制，先 stop 让 CameraX 正常写完 MP4 尾帧，WakeLock 由 Finalize 释放；
+     * 否则立即释放 WakeLock。相机由 Lifecycle 自动解绑。
+     */
     fun release() {
-        wakeLock.release()
+        released = true
+        val active = recording
+        if (active != null) {
+            if (!stopping) {
+                stopping = true
+                _state.value = VideoState.Preparing("保存中…")
+                runCatching { active.stop() }.onFailure { e ->
+                    Log.e(TAG, "release stop failed", e)
+                    stopping = false
+                    recording = null
+                    wakeLock.release()
+                    storage.discardPending()
+                }
+            }
+        } else if (!starting) {
+            wakeLock.release()
+        }
     }
 
     /** 绑定 CameraX（幂等）。须已获得 CAMERA 权限。 */
     @OptIn(ExperimentalCamera2Interop::class)
     private suspend fun bindCamera(): Boolean {
         if (videoCapture != null) return true
+        if (released) return false
 
         val provider = awaitProvider() ?: return false
+        if (released) return false
         provider.unbindAll()
 
         val cameraInfo = CameraSelector.DEFAULT_BACK_CAMERA
@@ -177,6 +245,7 @@ class VideoRecorder(
         )
         val capture = builder.build()
 
+        if (released) return false
         return try {
             provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, capture)
             videoCapture = capture
@@ -217,11 +286,16 @@ class VideoRecorder(
             is VideoRecordEvent.Finalize -> {
                 wakeLock.release()
                 recording = null
+                stopping = false
                 val pending = storage.pendingFile
                 val hasData = pending != null && pending.exists() && pending.length() > 0
 
                 if (event.hasError()) {
-                    Log.e(TAG, "finalize error=${event.error} cause=${event.cause?.message} bytes=${pending?.length() ?: 0}")
+                    Log.e(
+                        TAG,
+                        "finalize error=${event.error} cause=${event.cause?.message} " +
+                            "bytes=${pending?.length() ?: 0}"
+                    )
                     if (hasData) {
                         // 有数据的文件保留下来（可能不完整），避免长时间录制因中断而丢失
                         val kept = storage.finalize(recordingStartedAt, System.currentTimeMillis())

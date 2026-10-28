@@ -8,9 +8,15 @@ on:
 permissions:
   contents: write   # gh release 创建 Release 所需
 
+# 同一分支的新推送取消旧构建，避免排队与重复发布
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -51,7 +57,13 @@ jobs:
             echo ""
             echo "Commit: $COMMIT_MSG"
           } > release-notes.md
-          gh release create "v${GITHUB_SHA::7}" \
-            out/*.apk \
-            --title "RokidVideo debug ${GITHUB_SHA::7}" \
-            --notes-file release-notes.md
+          TAG="v${GITHUB_SHA::7}"
+          # 重跑同一提交时 Release 已存在，改为覆盖上传 APK
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk --clobber
+          else
+            gh release create "$TAG" \
+              out/*.apk \
+              --title "RokidVideo debug ${GITHUB_SHA::7}" \
+              --notes-file release-notes.md
+          fi

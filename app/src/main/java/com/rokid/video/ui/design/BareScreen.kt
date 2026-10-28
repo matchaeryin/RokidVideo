@@ -255,6 +255,7 @@ fun BareStatusIndicator(
             fontSize = BareTokens.CaptionSp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -277,7 +278,7 @@ fun BareKeyLegendBar(
     if (rows.isEmpty()) return
 
     val rowH = 16.dp
-    val totalH = (4 + rows.size * rowH.value).dp.coerceAtMost(BareTokens.LegendH)
+    val totalH = (4.dp + rowH * rows.size).coerceAtMost(BareTokens.LegendH)
     Column(
         modifier = modifier
             .fillMaxWidth()

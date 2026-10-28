@@ -8,7 +8,6 @@ import android.util.Log
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.content.ContextCompat
@@ -87,6 +86,7 @@ class BareGlassesInputDispatcher(context: Context) {
 
         private fun actionToEvent(action: String): BareKeyEvent? = when (action) {
             KeyEventAction.CLICK.action -> BareKeyEvent.Click
+            KeyEventAction.DOUBLE_CLICK.action -> BareKeyEvent.DoubleClick
             KeyEventAction.AI_START.action -> BareKeyEvent.LongPress
             else -> null
         }
@@ -122,10 +122,4 @@ fun RegisterBareKeyHandler(handler: BareKeyHandler) {
         dispatcher.setHandler(delegate)
         onDispose { dispatcher.clearHandlerIf(delegate) }
     }
-}
-
-@Composable
-fun rememberBareGlassesInputDispatcher(context: Context): BareGlassesInputDispatcher {
-    val appContext = context.applicationContext
-    return remember(appContext) { BareGlassesInputDispatcher(appContext) }
 }
