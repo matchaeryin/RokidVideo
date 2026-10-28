@@ -215,7 +215,7 @@ fun BareBatteryIndicator(
             }
         }
         Text(
-            text = if (charging) "$displayText ⚡" else displayText,
+            text = if (charging) "$displayText+" else displayText,
             color = color,
             fontSize = BareTokens.CaptionSp,
             fontWeight = FontWeight.SemiBold,

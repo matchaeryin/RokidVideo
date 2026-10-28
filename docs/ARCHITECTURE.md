@@ -121,7 +121,7 @@ stateDiagram-v2
 
 - `Preparing` 同时表示「启动相机」和「保存中」，用 `message` 区分；UI 在 `Preparing` 期间忽略单击，避免状态竞争。
 - `Saved.complete=false` 表示录制被中断（如系统回收、源失活），但已有数据被保留。
-- `Finalize` 是唯一把状态落到 `Saved/Error` 的地方；`stop()` 只负责发起停止。
+- `Finalize` 是正常结束路径上唯一把状态落到 `Saved/Error` 的地方；`start()` 绑定/启动失败、`stop()` 调用失败会直接落到 `Error`。
 
 ## 4. 关键设计决策
 
@@ -193,7 +193,8 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 
 - 物理屏 480×640，`GlassesDisplayFrame` 强制 `density=1`，dp/sp 与像素 1:1。
 - 安全区 y=80~560，顶部状态栏、底部按键指引，中央保持空白视野。
-- 仅使用黑色背景 + 荧光绿；不画装饰框，避免遮挡视线。
+- 以黑色背景 + 荧光绿为主；电量指示按等级使用红/橙/黄/绿，其余元素保持单绿。
+- 不画装饰框，避免遮挡视线。
 - 中央提示是瞬时的（默认 3 秒淡出），不常驻。
 
 ## 5. 线程模型

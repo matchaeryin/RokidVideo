@@ -20,7 +20,7 @@ Rokid Glasses 裸机录像 App（无 Rokid SDK）：CameraX `VideoCapture` + `Re
 5. **WakeLock 在 Finalize 释放**；`start()` 异常、`stop()` 失败、无录制销毁时也要释放。
 6. **主线程状态机**：`VideoRecorder` 的公开方法与 CameraX 回调都在主线程；不要引入后台线程改状态。
 7. **眼镜输入必须 abort 有序广播**，否则会触发系统 AI/设置/关机。
-8. **UI 约束**：480×640、安全区 y=80~560、density=1、黑底 + 荧光绿、无装饰框、中央尽量留空。
+8. **UI 约束**：480×640、安全区 y=80~560、density=1、黑底 + 荧光绿为主（电量有颜色分级）、无装饰框、中央尽量留空。
 9. **不引入 Rokid SDK**；这是裸机 Android 应用。
 10. **文案简短中文，避免 emoji**（眼镜字体可能缺字形）。
 
