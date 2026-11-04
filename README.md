@@ -149,6 +149,7 @@ RokidVideo/
 
 ## 文档
 
+- [采集数据说明](docs/DATA.md)：操作方式、文件结构、视频/IMU/meta 参数详解
 - [架构说明](docs/ARCHITECTURE.md)：分层、录制时序、状态机、关键设计决策
 - [开发指南](docs/DEVELOPMENT.md)：构建、调试、常见改动、排障
 - [AGENTS.md](AGENTS.md)：给后续 AI/接手者的速览与不变量

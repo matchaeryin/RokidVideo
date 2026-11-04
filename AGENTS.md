@@ -1,6 +1,6 @@
 # AGENTS.md · 接手速览
 
-给后续 AI / 开发者的最短上手路径。先读本文件，再按需读 [README](README.md)、[架构](docs/ARCHITECTURE.md)、[开发指南](docs/DEVELOPMENT.md)。
+给后续 AI / 开发者的最短上手路径。先读本文件，再按需读 [README](README.md)、[数据说明](docs/DATA.md)、[架构](docs/ARCHITECTURE.md)、[开发指南](docs/DEVELOPMENT.md)。
 
 ## 项目是什么
 
