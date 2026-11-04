@@ -13,8 +13,8 @@ android {
         // Rokid Glasses：YodaOS-Sprite 基于 Android 12（API 31）/ Android Go
         minSdk = 31
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {

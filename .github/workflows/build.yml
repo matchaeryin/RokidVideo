@@ -52,8 +52,11 @@ jobs:
           {
             echo "自动构建 Debug APK（debug 签名，可直接安装到眼镜调试）。"
             echo ""
-            echo "录像规格：1080p30（1920x1080 @ 30fps）"
-            echo "落盘路径：/sdcard/Pictures/bare_video/video_yyyyMMdd_HHmmss_HHmmss.mp4"
+            echo "录像规格：1080p30（1920x1080 @ 30fps），含音频与 IMU"
+            echo "落盘目录：/sdcard/Pictures/bare_video/session_yyyyMMdd_HHmmss/"
+            echo "  ├─ video_yyyyMMdd_HHmmss_HHmmss.mp4"
+            echo "  ├─ imu_yyyyMMdd_HHmmss.csv"
+            echo "  └─ meta.json"
             echo ""
             echo "Commit: $COMMIT_MSG"
           } > release-notes.md

@@ -45,7 +45,7 @@ sealed interface VideoState {
 }
 
 /**
- * 视频录制器：CameraX VideoCapture + Recorder，固定 1080p30。
+ * 视频录制器：CameraX VideoCapture + Recorder，固定 1080p30，并同步记录 IMU。
  *
  * 帧率控制：CameraX 1.3 无直接帧率 API，通过 Camera2 互操作钉住
  * `CONTROL_AE_TARGET_FPS_RANGE = [30, 30]`，让传感器稳定输出 30fps。
@@ -53,8 +53,8 @@ sealed interface VideoState {
  * 分辨率：QualitySelector 只请求 FHD（1920×1080），不设回退——
  * 设备不支持 1080p 录像时直接报错，避免悄悄录成低分辨率。
  *
- * 落盘：先写 `video_yyyyMMdd_HHmmss.pending.mp4`，结束后重命名为
- * `video_yyyyMMdd_HHmmss_HHmmss.mp4`（日期 + 开始/结束时间）。
+ * 落盘：每次录制一个 session 目录，内含
+ * `video_yyyyMMdd_HHmmss_HHmmss.mp4`、`imu_yyyyMMdd_HHmmss.csv`、`meta.json`。
  *
  * 线程约定：所有公开方法与 CameraX 回调都在主线程执行，内部状态无需加锁。
  */
@@ -73,6 +73,7 @@ class VideoRecorder(
     }
 
     private val storage = VideoStorage(context)
+    private val imuRecorder = ImuRecorder(context)
     private val wakeLock = WakeLockManager(context)
 
     private val _state = MutableStateFlow<VideoState>(VideoState.Idle)
@@ -80,6 +81,7 @@ class VideoRecorder(
 
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
+    private var session: RecordingSession? = null
     private var recordingStartedAt = 0L
 
     /** 防止重复进入 start()（bindCamera 会挂起，期间可能再次点击） */
@@ -123,7 +125,15 @@ class VideoRecorder(
                 return false
             }
 
-            val pending = storage.newPendingFile()
+            val newSession = storage.newSession()
+            session = newSession
+            val imuStarted = runCatching { imuRecorder.start(newSession.imuFile) }
+                .getOrDefault(false)
+            if (!imuStarted) {
+                Log.w(TAG, "IMU unavailable, continue without IMU")
+            }
+
+            val pending = newSession.pendingVideo
             val options = FileOutputOptions.Builder(pending).build()
             val pendingRecording = capture.output
                 .prepareRecording(context, options)
@@ -139,15 +149,18 @@ class VideoRecorder(
             Log.i(
                 TAG,
                 "recording -> ${pending.absolutePath} " +
-                    "(${CONSTANT.VIDEO_WIDTH_PX}x${CONSTANT.VIDEO_HEIGHT_PX}@$TARGET_FPS)"
+                    "(${CONSTANT.VIDEO_WIDTH_PX}x${CONSTANT.VIDEO_HEIGHT_PX}@$TARGET_FPS, " +
+                    "imu=$imuStarted)"
             )
             // 启动过程中用户已退出：立即收尾，Finalize 后文件仍会保留
             if (released) stop()
             true
         } catch (e: Exception) {
             Log.e(TAG, "start recording failed", e)
+            imuRecorder.stop()
+            session?.let { storage.discardSession(it) }
+            session = null
             wakeLock.release()
-            storage.discardPending()
             recording = null
             _state.value = VideoState.Error("录像启动失败：${e.message}")
             false
@@ -158,6 +171,9 @@ class VideoRecorder(
 
     /** 结束录制；最终状态在 Finalize 事件中落到 [VideoState.Saved] */
     fun stop() {
+        // 先停 IMU，保证 CSV 在 meta.json 写入前已关闭
+        imuRecorder.stop()
+
         val active = recording
         if (active == null) {
             // 理论上不会出现；兜底避免状态卡在 Recording
@@ -172,7 +188,8 @@ class VideoRecorder(
             stopping = false
             recording = null
             wakeLock.release()
-            storage.discardPending()
+            session?.let { storage.discardSession(it) }
+            session = null
             _state.value = VideoState.Error("停止录制失败：${e.message}")
         }
     }
@@ -185,6 +202,8 @@ class VideoRecorder(
      */
     fun release() {
         released = true
+        imuRecorder.stop()
+
         val active = recording
         if (active != null) {
             if (!stopping) {
@@ -195,7 +214,8 @@ class VideoRecorder(
                     stopping = false
                     recording = null
                     wakeLock.release()
-                    storage.discardPending()
+                    session?.let { storage.discardSession(it) }
+                    session = null
                 }
             }
         } else if (!starting) {
@@ -287,32 +307,71 @@ class VideoRecorder(
                 wakeLock.release()
                 recording = null
                 stopping = false
-                val pending = storage.pendingFile
-                val hasData = pending != null && pending.exists() && pending.length() > 0
+
+                // 确保 IMU CSV 已关闭；重复调用返回同一份结果
+                val imuInfo = imuRecorder.stop()
+                val currentSession = session
+                session = null
+                if (currentSession == null) {
+                    _state.value = VideoState.Error("保存失败：会话不存在")
+                    return
+                }
+
+                val endMs = System.currentTimeMillis()
+                val durationMs = event.recordingStats.recordedDurationNanos / 1_000_000
+                val pending = currentSession.pendingVideo
+                val hasData = pending.exists() && pending.length() > 0
 
                 if (event.hasError()) {
                     Log.e(
                         TAG,
                         "finalize error=${event.error} cause=${event.cause?.message} " +
-                            "bytes=${pending?.length() ?: 0}"
+                            "bytes=${pending.length()}"
                     )
                     if (hasData) {
                         // 有数据的文件保留下来（可能不完整），避免长时间录制因中断而丢失
-                        val kept = storage.finalize(recordingStartedAt, System.currentTimeMillis())
-                        _state.value = VideoState.Saved(
-                            kept ?: pending!!,
-                            complete = false
-                        )
+                        val kept = storage.finalize(currentSession, endMs)
+                        if (kept != null) {
+                            if (!storage.writeMeta(
+                                    currentSession,
+                                    kept,
+                                    complete = false,
+                                    videoStartedAtMs = recordingStartedAt,
+                                    endMs = endMs,
+                                    durationMs = durationMs,
+                                    imu = imuInfo
+                                )
+                            ) {
+                                Log.w(TAG, "write meta failed for ${currentSession.dir.name}")
+                            }
+                            _state.value = VideoState.Saved(kept, complete = false)
+                        } else {
+                            storage.discardSession(currentSession)
+                            _state.value = VideoState.Error("保存失败：文件不存在")
+                        }
                     } else {
-                        storage.discardPending()
+                        storage.discardSession(currentSession)
                         _state.value = VideoState.Error(errorMessage(event.error))
                     }
                 } else {
-                    val saved = storage.finalize(recordingStartedAt, System.currentTimeMillis())
+                    val saved = storage.finalize(currentSession, endMs)
                     if (saved != null) {
+                        if (!storage.writeMeta(
+                                currentSession,
+                                saved,
+                                complete = true,
+                                videoStartedAtMs = recordingStartedAt,
+                                endMs = endMs,
+                                durationMs = durationMs,
+                                imu = imuInfo
+                            )
+                        ) {
+                            Log.w(TAG, "write meta failed for ${currentSession.dir.name}")
+                        }
                         Log.i(TAG, "saved ${saved.absolutePath} ${saved.length()}B")
                         _state.value = VideoState.Saved(saved, complete = true)
                     } else {
+                        storage.discardSession(currentSession)
                         _state.value = VideoState.Error("保存失败：文件不存在")
                     }
                 }

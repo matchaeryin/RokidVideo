@@ -1,10 +1,10 @@
 # RokidVideo · 眼镜录像
 
-Rokid Glasses 裸机（不依赖 Rokid SDK）录像应用：调用眼镜摄像头录制 **1080p30 MP4**，同时录入麦克风声音，文件按日期与起止时间命名，便于 `adb pull` 归档。
+Rokid Glasses 裸机（不依赖 Rokid SDK）录像应用：调用眼镜摄像头录制 **1080p30 MP4**，同时录入麦克风声音与 IMU，按会话目录归档，便于 `adb pull` 后做视频模型训练数据。
 
 - 仓库：<https://github.com/matchaeryin/RokidVideo>（私有）
 - 包名：`com.rokid.video`
-- 当前版本：`1.0`（versionCode 1）
+- 当前版本：`1.1`（versionCode 2）
 
 ## 功能与规格
 
@@ -13,8 +13,9 @@ Rokid Glasses 裸机（不依赖 Rokid SDK）录像应用：调用眼镜摄像�
 | 分辨率 | 固定 1920×1080（CameraX `Quality.FHD`），不支持时直接报错，不静默降级 |
 | 帧率 | 固定 30fps，通过 Camera2 `CONTROL_AE_TARGET_FPS_RANGE=[30,30]` 钉住传感器 |
 | 音频 | 单文件 MP4，含麦克风音轨（`withAudioEnabled()`） |
+| IMU | 加速度计 + 陀螺仪 + 旋转矢量，约 50Hz，写入 `imu_*.csv` |
 | 编码 | CameraX `Recorder` 默认编码（H.264 + AAC） |
-| 落盘 | `/sdcard/Pictures/bare_video/video_yyyyMMdd_HHmmss_HHmmss.mp4` |
+| 落盘 | `/sdcard/Pictures/bare_video/session_yyyyMMdd_HHmmss/` |
 | 交互 | TouchPad / 镜腿单击开始·结束；双击退出（录制中先保存） |
 | 电量保护 | 低于 5% 自动停止并保存 |
 | 屏幕 | 480×640，安全区 y=80~560，黑底绿字，亮度 30% |
@@ -50,18 +51,41 @@ adb install -r RokidVideo-<sha>.apk
 
 ## 输出位置
 
-优先写入公共目录（可直接 `adb pull`）：
+优先写入公共目录（可直接 `adb pull`）。每次录制一个会话目录：
 
 ```text
 /sdcard/Pictures/bare_video/
-├─ video_20260925_143012_143512.mp4
-├─ video_20260925_150001_150845.mp4
+├─ session_20261104_143012/
+│  ├─ video_20261104_143012_143512.mp4
+│  ├─ imu_20261104_143012.csv
+│  └─ meta.json
+├─ session_20261104_150001/
+│  ├─ video_20261104_150001_150845.mp4
+│  ├─ imu_20261104_150001.csv
+│  └─ meta.json
 └─ ...
 ```
 
-文件名规则：`video_<日期>_<开始时间>_<结束时间>.mp4`。
+- 视频：`video_<日期>_<开始时间>_<结束时间>.mp4`
+- IMU：`imu_<日期>_<开始时间>.csv`
+- 元数据：`meta.json`（设备、分辨率、帧率、时长、IMU 传感器与样本数等）
 
 录制过程中先写临时文件 `video_yyyyMMdd_HHmmss.pending.mp4`，结束后重命名；同秒重名自动追加 `_2`、`_3`，不会覆盖已有录像。
+
+IMU CSV 列：
+
+```text
+sensor,timestamp_ns,wallclock_ms,x,y,z,w
+accelerometer,123456789000,1790000000123.456,0.12,-0.03,9.78,
+gyroscope,123456789000,1790000000123.456,0.001,0.002,-0.001,
+rotation_vector,123456789000,1790000000123.456,0.01,0.02,0.03,0.99
+```
+
+- `timestamp_ns`：`SensorEvent.timestamp`，与 `SystemClock.elapsedRealtimeNanos()` 同基准
+- `wallclock_ms`：录制开始时的墙钟偏移 + timestamp，便于与视频 PTS 对齐
+- `w`：仅旋转矢量有值
+
+对齐时以 `meta.json` 的 `video.started_at_ms` 作为视频起点，CSV 的 `wallclock_ms` 是绝对墙钟。
 
 若未授予「所有文件访问权限」，应用会引导开启；存储层在公共目录不可写时按以下顺序回退：
 
@@ -110,7 +134,8 @@ RokidVideo/
 │  ├─ app/CONSTANT.kt              # 屏幕、分辨率、帧率、目录常量
 │  ├─ record/
 │  │  ├─ VideoRecorder.kt          # 录制状态机 + CameraX 绑定
-│  │  └─ VideoStorage.kt           # 目录选择、临时文件、重命名归档
+│  │  ├─ VideoStorage.kt           # 会话目录、临时文件、meta.json
+│  │  └─ ImuRecorder.kt            # IMU 采集与 CSV 写入
 │  ├─ ui/
 │  │  ├─ RecordScreen.kt           # 录像主界面（权限、状态、手势）
 │  │  ├─ design/                   # 480×640 裸屏 UI 组件
@@ -131,7 +156,10 @@ RokidVideo/
 ## 已知限制
 
 - **固定 1080p30**：设备不支持 FHD 录像时启动失败，不会自动降到 720p。需要 720p 时见开发指南。
-- **无暂停/续录**：结束即保存，再次单击开始新文件。
+- **IMU 采样率**：名义 50Hz（`SENSOR_DELAY_GAME`），实际频率随设备/负载浮动；`meta.json` 记录名义值。
+- **IMU 停止时机**：单击停止时关闭 IMU，视频 Finalize 可能晚几十到几百毫秒；末尾少量帧可能没有 IMU 样本。
+- **无逐帧传感器时间戳**：视频只有容器 PTS，IMU 用录制开始墙钟对齐；需要更高精度时再并发一路 `ImageAnalysis` 记录 `ImageInfo.timestamp`。
+- **无暂停/续录**：结束即保存，再次单击开始新会话。
 - **无分段**：单次录制是一个文件，长时间录制受存储空间限制。
 - **方向**：视频方向由 CameraX 根据显示旋转决定；不同固件/佩戴方向可能需要在 `VideoCapture` 上显式设置 `targetRotation`。
 - **Debug 签名**：CI 产出的是 debug APK，正式分发需配置 release 签名。

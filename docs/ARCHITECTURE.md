@@ -23,7 +23,8 @@ flowchart TB
     end
 
     subgraph Infra[基础设施]
-        ST[VideoStorage<br/>目录 / 临时文件 / 重命名]
+        ST[VideoStorage<br/>会话目录 / meta.json]
+        IMU[ImuRecorder<br/>IMU CSV]
         WL[WakeLockManager]
         BM[BatteryMonitor]
         IN[BareGlassesInputDispatcher]
@@ -33,6 +34,7 @@ flowchart TB
     subgraph Platform[平台]
         CX[CameraX<br/>VideoCapture + Recorder]
         C2[Camera2Interop<br/>AE FPS Range]
+        SN[SensorManager<br/>加速度/陀螺仪/旋转矢量]
         FS[(Pictures/bare_video)]
     end
 
@@ -43,10 +45,13 @@ flowchart TB
     RS --> PM
     VR --> VS
     VR --> ST
+    VR --> IMU
     VR --> WL
     VR --> CX
     VR --> C2
+    IMU --> SN
     ST --> FS
+    IMU --> FS
     IN --> RS
 ```
 
@@ -57,7 +62,8 @@ flowchart TB
 | `MainActivity` | 窗口全屏、亮度、系统按键转成语义事件 | 录制、权限、业务 UI |
 | `RecordScreen` | 权限申请、状态文案、手势响应、低电量停止 | 相机绑定、文件命名 |
 | `VideoRecorder` | 绑定相机、启动/停止录制、状态机、错误映射 | UI 文案布局、权限弹窗 |
-| `VideoStorage` | 选可写目录、临时文件、最终命名、清理 | 编码、相机 |
+| `VideoStorage` | 选可写目录、创建会话目录、临时文件、最终命名、meta.json、清理 | 编码、相机、IMU 采样 |
+| `ImuRecorder` | 注册传感器、写 IMU CSV、提供样本数与传感器列表 | 视频编码、会话目录选择 |
 | `BareGlassesInputDispatcher` | TouchPad/镜腿事件统一分发、拦截系统默认行为 | 业务动作 |
 | `BatteryMonitor` | 粘性广播读取电量/充电状态 | 自动停止策略（在 UI 层） |
 | `WakeLockManager` | 录制期间 PARTIAL_WAKE_LOCK | 屏幕常亮（由 Activity 负责） |
@@ -72,6 +78,7 @@ sequenceDiagram
     participant V as VideoRecorder
     participant C as CameraX
     participant S as VideoStorage
+    participant I as ImuRecorder
     participant F as 文件系统
 
     U->>A: TouchPad 单击（KEYCODE_ENTER up）
@@ -81,8 +88,10 @@ sequenceDiagram
     V->>C: ProcessCameraProvider.getInstance()
     V->>C: QualitySelector.getSupportedQualities(cameraInfo)
     V->>C: bindToLifecycle(VideoCapture(FHD, AE 30fps))
-    V->>S: newPendingFile()
-    S->>F: video_yyyyMMdd_HHmmss.pending.mp4
+    V->>S: newSession()
+    S->>F: session_yyyyMMdd_HHmmss/ + meta.json(status=recording)
+    V->>I: start(imuFile)
+    I->>F: imu_yyyyMMdd_HHmmss.csv
     V->>C: prepareRecording().withAudioEnabled().start()
     C-->>V: VideoRecordEvent.Start
     V-->>R: VideoState.Recording(startedAtMs)
@@ -91,10 +100,13 @@ sequenceDiagram
     U->>A: 再次单击
     A->>R: BareKeyEvent.Click
     R->>V: stop()
+    V->>I: stop()（关闭 CSV）
     V->>C: Recording.stop()
     C-->>V: VideoRecordEvent.Finalize
-    V->>S: finalize(startMs, endMs)
+    V->>S: finalize(session, endMs)
     S->>F: rename → video_yyyyMMdd_HHmmss_HHmmss.mp4
+    V->>S: writeMeta(complete, duration, imu)
+    S->>F: meta.json(status=complete)
     V-->>R: VideoState.Saved(file)
     R-->>U: “已保存”提示
 ```
@@ -148,17 +160,30 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 - 设备必须支持该 FPS 范围，否则绑定/启动可能失败。
 - 这是「目标范围」，极端暗光下仍可能因曝光时间变长而掉帧；需要严格恒定帧率时应改用 `CONTROL_AE_MODE_OFF` + 手动曝光，但会牺牲自动曝光。
 
-### 4.3 临时文件 + Finalize 重命名
+### 4.3 会话目录 + 临时文件 + Finalize 重命名
 
-录制开始时不知道结束时间，因此：
+每次录制创建一个 `session_yyyyMMdd_HHmmss/` 目录，录制开始时写入初始 `meta.json`（`status=recording`），即使进程崩溃也能知道会话与文件对应关系。视频先写临时文件：
 
-1. `newPendingFile()` 生成 `video_yyyyMMdd_HHmmss.pending.mp4`；
+1. `newSession()` 创建 `session_.../`、`video_yyyyMMdd_HHmmss.pending.mp4`、`imu_yyyyMMdd_HHmmss.csv`、`meta.json`；
 2. `VideoRecordEvent.Finalize` 后用开始/结束时间重命名为 `video_yyyyMMdd_HHmmss_HHmmss.mp4`；
 3. 同秒重名追加 `_2`、`_3`，避免覆盖；
 4. 有错误但文件有数据时保留文件（`complete=false`），避免长时间录制因中断全部丢失；
-5. 有错误且无数据时删除临时文件。
+5. 有错误且无数据时删除整个会话目录。
 
-### 4.4 存储目录优先级
+### 4.4 IMU 同步
+
+`ImuRecorder` 注册加速度计、陀螺仪、旋转矢量，输出 `imu_yyyyMMdd_HHmmss.csv`：
+
+- 采样率名义 50Hz（`SENSOR_DELAY_GAME`），实际频率随设备/负载浮动；
+- `timestamp_ns` 使用 `SensorEvent.timestamp`，与 `SystemClock.elapsedRealtimeNanos()` 同基准；
+- `wallclock_ms` = 录制开始时的墙钟偏移 + `timestamp_ns`，便于与视频 PTS 对齐；
+- 对齐锚点：`meta.json` 的 `video.started_at_ms`；CSV 的 `wallclock_ms` 是绝对墙钟；
+- 传感器回调在主线程，CSV 写入在单线程 executor，避免阻塞；
+- `stop()` 会等待写盘线程关闭文件（最多 2 秒），然后才写最终 `meta.json`；
+- IMU 在 `stop()` 时关闭，视频 Finalize 可能略晚；末尾少量帧可能没有 IMU 样本；
+- 无可用传感器时录制继续，`meta.json` 中 `imu.file=null`。
+
+### 4.5 存储目录优先级
 
 `VideoStorage.rootDir()` 每次录制前重新探测，授权后无需重启：
 
@@ -169,13 +194,13 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 
 用探针文件真实写入验证，而不是只信 `File.canWrite()`。
 
-### 4.5 WakeLock 生命周期
+### 4.6 WakeLock 生命周期
 
 - `start()` 在启动录制前获取 `PARTIAL_WAKE_LOCK`，防止 CPU 休眠导致丢帧/文件损坏。
 - `Finalize` 时释放；`stop()` 失败、`start()` 异常、Activity 销毁且无录制时也会释放。
 - 屏幕常亮由 `FLAG_KEEP_SCREEN_ON` 负责，与 WakeLock 分离。
 
-### 4.6 眼镜输入
+### 4.7 眼镜输入
 
 `MainActivity` 把系统事件转成语义事件：
 
@@ -189,7 +214,7 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 
 `BareGlassesInputDispatcher` 注册高优先级有序广播，并在 `onReceive` 中 `abortBroadcast()`，避免触发系统 AI、设置、关机等默认行为。
 
-### 4.7 UI 约束
+### 4.8 UI 约束
 
 - 物理屏 480×640，`GlassesDisplayFrame` 强制 `density=1`，dp/sp 与像素 1:1。
 - 安全区 y=80~560，顶部状态栏、底部按键指引，中央保持空白视野。
@@ -202,7 +227,8 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 - 所有 `VideoRecorder` 公开方法与 CameraX 回调都在主线程；`StateFlow` 更新无需加锁。
 - `start()` 是 `suspend`，只在等待 `ProcessCameraProvider` 时挂起；恢复后仍在主线程。
 - `starting/stopping/released` 用于防止重入与 Activity 销毁后的竞态。
-- `VideoStorage` 的写探针与重命名是短时文件操作，在主线程执行；不要在这里加大文件拷贝。
+- `ImuRecorder` 的传感器回调在主线程，CSV 写入在单线程 executor；`stop()` 最多等待 2 秒关闭文件。
+- `VideoStorage` 的写探针、重命名与 meta.json 写入是短时文件操作，在主线程执行；不要在这里加大文件拷贝。
 
 ## 6. 错误处理
 
@@ -210,8 +236,11 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 | --- | --- |
 | 缺少相机/麦克风权限 | `Error("缺少相机/麦克风权限")`，UI 引导授权 |
 | 设备不支持 FHD | `Error("设备不支持 1080p 录制或相机绑定失败")` |
-| 启动异常 | 释放 WakeLock、删除临时文件、`Error("录像启动失败：…")` |
-| 停止异常 | 释放 WakeLock、删除临时文件、`Error("停止录制失败：…")` |
+| 启动异常 | 释放 WakeLock、删除会话目录、`Error("录像启动失败：…")` |
+| 停止异常 | 释放 WakeLock、删除会话目录、`Error("停止录制失败：…")` |
+| IMU 不可用 | 录制继续，`meta.json` 中 `imu.file=null` |
+| IMU 写盘失败 | 记录日志，录制继续；已写入的样本保留 |
+| 会话目录创建失败 | `Error("录像启动失败：无法创建会话目录…")` |
 | Finalize 错误且有数据 | 保留文件，`Saved(complete=false)` |
 | Finalize 错误且无数据 | 删除临时文件，按错误码映射中文提示 |
 | 存储空间不足 | `Error("存储空间不足")` |
@@ -223,7 +252,10 @@ Camera2Interop.Extender(VideoCapture.Builder(recorder))
 | 改 720p30 | `VideoRecorder.bindCamera()` 的质量检查与 `QualitySelector`；`CONSTANT` 宽高；README/文档 |
 | 改帧率 | `CONSTANT.VIDEO_FPS`；确认设备支持对应 `CONTROL_AE_TARGET_FPS_RANGE` |
 | 改输出目录 | `CONSTANT.VIDEO_DIR_NAME`；`VideoStorage.rootDir()` |
+| 改会话命名 | `VideoStorage.newSession()` 的 `session_...` 前缀 |
 | 改文件命名 | `VideoStorage` 的 `dateFmt/timeFmt/dateTimeFmt` 与 `finalize()` |
+| 改 IMU 采样率 | `ImuRecorder.SAMPLE_RATE_US` 与 `SENSOR_DELAY`（需确认设备支持） |
+| 改 meta 字段 | `VideoStorage.writeMeta()` / `writeInitialMeta()` |
 | 改手势 | `MainActivity` 按键映射；`BareGlassesInputDispatcher.actionToEvent()`；`RecordScreen` 的 handler |
 | 改 UI | `ui/design/BareScreen.kt`、`BareTokens.kt`、`ui/theme/*` |
 | 加暂停/续录 | 需要引入多段文件或 MediaMuxer 层，CameraX `Recorder` 不直接支持暂停 |
