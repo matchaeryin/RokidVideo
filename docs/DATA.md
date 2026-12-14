@@ -88,7 +88,7 @@ adb shell am force-stop com.rokid.video
 | 帧率 | 30fps | `CONTROL_AE_TARGET_FPS_RANGE=[30,30]` 钉住传感器；极端暗光下曝光时间变长仍可能轻微掉帧 |
 | 视频编码 | H.264 | CameraX `Recorder` 默认编码器 |
 | 码率 | 系统编码器自动选择 | 1080p30 通常在 8–16 Mbps 量级，实际值随场景运动量变化 |
-| 音频编码 | AAC | 单声道麦克风，与视频封装在同一 MP4 |
+| 音频编码 | AAC | CameraX 默认 `AudioConfig`（通常单声道 44.1kHz），与视频封装在同一 MP4 |
 | 封装 | MP4 | 录制中为 `.pending.mp4` 临时文件 |
 | 时长上限 | 无软件限制 | 受存储空间与电量约束；`meta.json` 记录实际时长 |
 | 方向 | 由 CameraX 按显示旋转写入 | 不同固件/佩戴方向可能需要在 `VideoCapture` 上显式设置 `targetRotation` |
@@ -109,6 +109,7 @@ ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,avg_fra
 | 传感器 | accelerometer（加速度计）、gyroscope（陀螺仪）、rotation_vector（旋转矢量） | 设备提供几个记几个；全部缺失时录制继续，`meta.json` 的 `imu.file` 为 null |
 | 名义采样率 | 约 50 Hz | `SensorManager.SENSOR_DELAY_GAME`，名义间隔 `SAMPLE_RATE_US = 20000` 微秒；实际频率随设备与负载浮动 |
 | 单位 | 加速度 m/s²，陀螺仪 rad/s，旋转矢量四元数（x,y,z,w） | Android 传感器标准单位 |
+| 硬件信息 | name / vendor / version / maximumRange / resolution / minDelay / power | 来自 `Sensor` 对象，写入 `meta.json` 的 `imu.sensor_details` |
 | 写盘 | 单线程后台 executor | 不阻塞相机录制；每 50 条样本 flush 一次 |
 | 停止时机 | 单击停止时立即关闭 CSV | 视频 Finalize 可能晚几十到几百毫秒，末尾少量帧可能没有 IMU 样本 |
 
@@ -171,7 +172,30 @@ adb shell dumpsys sensors | grep -iE "accel|gyro|rotation|vendor|name"
     "file": "imu_20261104_143012.csv",
     "path": "/sdcard/Pictures/bare_video/session_20261104_143012/imu_20261104_143012.csv",
     "sensors": ["accelerometer", "gyroscope", "rotation_vector"],
+    "sensor_details": [
+      {
+        "type": "accelerometer",
+        "name": "BMI270 Accelerometer",
+        "vendor": "Bosch",
+        "version": 1,
+        "max_range": 78.4532,
+        "resolution": 0.0023956298,
+        "min_delay_us": 5000,
+        "power_ma": 0.15
+      },
+      {
+        "type": "gyroscope",
+        "name": "BMI270 Gyroscope",
+        "vendor": "Bosch",
+        "version": 1,
+        "max_range": 34.906586,
+        "resolution": 0.0010652642,
+        "min_delay_us": 5000,
+        "power_ma": 0.65
+      }
+    ],
     "sample_rate_us": 20000,
+    "sample_rate_hz": 50,
     "samples": 5250
   }
 }
@@ -185,7 +209,9 @@ adb shell dumpsys sensors | grep -iE "accel|gyro|rotation|vendor|name"
 | `video.duration_ms` | 编码器报告的实际录制时长，与文件 PTS 一致 |
 | `video.complete` | false 表示中断保留的不完整文件 |
 | `imu.sensors` | 实际注册成功的传感器列表 |
+| `imu.sensor_details` | 每个传感器的硬件信息：`type`/`name`/`vendor`/`version`/`max_range`/`resolution`/`min_delay_us`/`power_ma` |
 | `imu.sample_rate_us` | 名义采样间隔（微秒），20000 = 50Hz；实际频率请用 CSV 实测 |
+| `imu.sample_rate_hz` | 名义采样率（Hz），由 `1_000_000 / sample_rate_us` 计算 |
 | `imu.samples` | 本次会话写入的样本总数（三个传感器合计） |
 
 ### 3.4 时间基准汇总

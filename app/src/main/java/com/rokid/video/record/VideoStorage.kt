@@ -155,7 +155,25 @@ class VideoStorage(private val context: Context) {
                 put("file", imu.file?.name ?: JSONObject.NULL)
                 put("path", imu.file?.absolutePath ?: JSONObject.NULL)
                 put("sensors", JSONArray().apply { imu.sensors.forEach { put(it) } })
+                put("sensor_details", JSONArray().apply {
+                    imu.sensorDetails.forEach { detail ->
+                        put(JSONObject().apply {
+                            put("type", detail.type)
+                            put("name", detail.name)
+                            put("vendor", detail.vendor)
+                            put("version", detail.version)
+                            put("max_range", detail.maxRange.toDouble())
+                            put("resolution", detail.resolution.toDouble())
+                            put("min_delay_us", detail.minDelayUs)
+                            put("power_ma", detail.powerMa.toDouble())
+                        })
+                    }
+                })
                 put("sample_rate_us", imu.sampleRateUs)
+                put(
+                    "sample_rate_hz",
+                    if (imu.sampleRateUs > 0) 1_000_000 / imu.sampleRateUs else 0
+                )
                 put("samples", imu.sampleCount)
             })
         }
@@ -183,7 +201,10 @@ class VideoStorage(private val context: Context) {
             })
             put("imu", JSONObject().apply {
                 put("file", session.imuFile.name)
+                put("sensors", JSONArray())
+                put("sensor_details", JSONArray())
                 put("sample_rate_us", ImuRecorder.SAMPLE_RATE_US)
+                put("sample_rate_hz", 1_000_000 / ImuRecorder.SAMPLE_RATE_US)
             })
         }
         writeJson(session.metaFile, root)

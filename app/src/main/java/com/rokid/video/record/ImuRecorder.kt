@@ -17,10 +17,23 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+/** 单个 IMU 传感器的硬件信息，写入 meta.json */
+data class ImuSensorInfo(
+    val type: String,
+    val name: String,
+    val vendor: String,
+    val version: Int,
+    val maxRange: Float,
+    val resolution: Float,
+    val minDelayUs: Int,
+    val powerMa: Float
+)
+
 /** IMU 采集结果，写入 meta.json */
 data class ImuInfo(
     val file: File?,
     val sensors: List<String>,
+    val sensorDetails: List<ImuSensorInfo>,
     val sampleRateUs: Int,
     val sampleCount: Long
 )
@@ -53,6 +66,7 @@ class ImuRecorder(private val context: Context) {
 
     private val sampleCount = AtomicLong(0)
     private val registeredSensors = mutableListOf<String>()
+    private val registeredSensorDetails = mutableListOf<ImuSensorInfo>()
     private val sensorNames = mutableMapOf<Int, String>()
 
     @Volatile private var running = false
@@ -86,6 +100,7 @@ class ImuRecorder(private val context: Context) {
         file = null
         sampleCount.set(0)
         registeredSensors.clear()
+        registeredSensorDetails.clear()
         sensorNames.clear()
 
         val manager = sensorManager ?: return false
@@ -123,6 +138,18 @@ class ImuRecorder(private val context: Context) {
             available.forEach { (name, sensor) ->
                 if (manager.registerListener(listener, sensor, SENSOR_DELAY)) {
                     registeredSensors.add(name)
+                    registeredSensorDetails.add(
+                        ImuSensorInfo(
+                            type = name,
+                            name = sensor.name,
+                            vendor = sensor.vendor,
+                            version = sensor.version,
+                            maxRange = sensor.maximumRange,
+                            resolution = sensor.resolution,
+                            minDelayUs = sensor.minDelay,
+                            powerMa = sensor.power
+                        )
+                    )
                     sensorNames[sensor.type] = name
                 }
             }
@@ -150,7 +177,7 @@ class ImuRecorder(private val context: Context) {
     /** 停止记录并关闭文件；重复调用返回同一份结果 */
     fun stop(): ImuInfo {
         if (!running) {
-            return lastInfo ?: ImuInfo(null, emptyList(), SAMPLE_RATE_US, 0)
+            return lastInfo ?: ImuInfo(null, emptyList(), emptyList(), SAMPLE_RATE_US, 0)
         }
         running = false
         runCatching { sensorManager?.unregisterListener(listener) }
@@ -180,6 +207,7 @@ class ImuRecorder(private val context: Context) {
         val info = ImuInfo(
             file = file,
             sensors = registeredSensors.toList(),
+            sensorDetails = registeredSensorDetails.toList(),
             sampleRateUs = SAMPLE_RATE_US,
             sampleCount = sampleCount.get()
         )
